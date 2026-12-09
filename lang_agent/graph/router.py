@@ -47,3 +47,13 @@ def route_after_retest(state: AgentState) -> str:
         return "handoff"
     return "retry"
 
+
+def route_after_verification(state: AgentState) -> str:
+    if bool(state.get("verification_approved")):
+        return "approved"
+    rejections = int(state.get("verify_rejections", 0))
+    max_rejections = int(state.get("max_verify_rejections", 1))
+    if rejections > max_rejections:
+        return "handoff"
+    return "reject"
+

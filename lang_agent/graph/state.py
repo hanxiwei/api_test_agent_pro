@@ -28,6 +28,12 @@ class AgentState(TypedDict, total=False):
     short_memory_hit: bool
     retrieved_examples: list[str]
     proposed_fix_code: str
+    verification_approved: bool
+    verification_confidence: float
+    verification_reasons: list[str]
+    verify_feedback: str
+    verify_rejections: int
+    max_verify_rejections: int
     final_result: dict[str, Any]
     handoff_report: dict[str, Any]
     repair_history: list[dict[str, Any]]

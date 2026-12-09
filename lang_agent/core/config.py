@@ -23,6 +23,12 @@ class HealSettings:
 
 
 @dataclass(frozen=True)
+class VerifySettings:
+    enable: bool
+    max_rejections: int
+
+
+@dataclass(frozen=True)
 class MemorySettings:
     enable_long_memory: bool
     chroma_dir: str
@@ -36,6 +42,7 @@ class Settings:
     pytest_args: list[str]
     model: ModelSettings
     heal: HealSettings
+    verify: VerifySettings
     memory: MemorySettings
 
 
@@ -58,6 +65,7 @@ def load_settings(config_path: str | Path, overrides: dict[str, Any] | None = No
 
     model = raw.get("model", {}) or {}
     heal = raw.get("heal", {}) or {}
+    verify = raw.get("verify", {}) or {}
     memory = raw.get("memory", {}) or {}
 
     provider = str(model.get("provider", "openai"))
@@ -71,6 +79,10 @@ def load_settings(config_path: str | Path, overrides: dict[str, Any] | None = No
         pytest_args=[str(x) for x in (raw.get("pytest_args", []) or [])],
         model=ModelSettings(provider=provider, name=model_name, temperature=temperature),
         heal=HealSettings(max_rounds=int(heal.get("max_rounds", 3))),
+        verify=VerifySettings(
+            enable=bool(verify.get("enable", True)),
+            max_rejections=int(verify.get("max_rejections", 1)),
+        ),
         memory=MemorySettings(
             enable_long_memory=bool(memory.get("enable_long_memory", False)),
             chroma_dir=str(memory.get("chroma_dir", ".chroma")),

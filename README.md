@@ -42,11 +42,11 @@
 2. 生成一套企业级分层的 **pytest 工程**（`api / testcases / utils / data / config / reports / conftest.py / pytest.ini`）
 3. 执行 pytest，结构化采集失败用例、失败文件、行号、堆栈、stdout/stderr
 4. 失败分三类诊断：`code_bug / api_bug / env_bug`，并给出置信度 confidence、原因 reasons、可操作提示 actionable_hint
-5. **只对高置信度的 code_bug** 进入自动修复：短期记忆（同错 0 次 LLM）→ 长期记忆 ChromaDB few-shot → LLM 重写失败文件 → 回归验证，最多 3 轮
+5. **只对高置信度的 code_bug** 进入自动修复：短期记忆（同错 0 次 LLM）→ 长期记忆 ChromaDB few-shot → LLM 重写失败文件 → **评审 Agent 复核后才落盘** → 回归验证，最多 3 轮
 6. 回归通过才写入长期记忆（validated-only），并通过 CLI、Streamlit 暴露同一份结构化报告。
 7. 内置 Agent 评测体系：分层评测集（自愈 / 门控 / 生成 / 记忆四类能力，7 个用例）自动判分 + Pass@k，可回测"改 Prompt / 换模型 / 改记忆策略有没有变好"。
 
-整个自愈内核用 **LangGraph 状态机** 编排，支持门控、熔断、handoff（不确定就不乱修）。
+整个自愈内核用 **LangGraph 状态机** 编排，采用 **Generator-Verifier 多 Agent 协作**：修复 Agent（Generator）生成方案，评审 Agent（Verifier）复核通过后才落盘；整体支持门控、熔断、handoff（不确定就不乱修）。
 
 ---
 
@@ -69,7 +69,7 @@ API Test Agent Pro 是一个面向 **SDET / 测开工程师 / AI Infra 开发者
 | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | **写用例太慢**：新接口一出来，testcase 一个一个写要一周  | `OpenAPI → Scenario → pytest` 一键生成，按资源聚合 CRUD 场景，秒出工程                                                          |
 | **维护成本高**：接口一迭代，用例批量失败，人工逐个修     | **LLM 自愈闭环**：code_bug 自修，最多 3 轮 + 记忆沉淀，下次同错直接命中                                                         |
-| **越修越可恶**：LLM 改错比没修还糟，断言被削弱还看不出来 | **三层保护**：诊断置信度门控（<0.7 不进修复） + 修复 AST 门控（断言少了 / 没测函数 / 语法错直接拦截） + 原子写（不会写坏文件）  |
+| **越修越可恶**：LLM 改错比没修还糟，断言被削弱还看不出来 | **四层保护**：诊断置信度门控（<0.7 不进修复） + 修复 AST 门控（断言少了 / 没测函数 / 语法错直接拦截） + 评审 Agent 语义复核（根因没解决 / 弱化断言就打回） + 原子写（不会写坏文件）  |
 | **报错看不懂**：堆栈 + 乱码，新人根本不知道下一步做什么  | **统一异常体系 + 可操作 user_hint**：解析器、执行器、LLM、门控都抛结构化错误，runner 兜底写 handoff_report，CLI/UI 直接念给人听 |
 
 面试叙事：它不是"让 GPT 改代码的玩具脚本"，而是一套"生成 + 执行 + 诊断 + 门控 + 记忆 + 展示"边界清晰的 Agent Harness——边界就是：能修就修，修不了就交给人，绝对不让系统越界。
@@ -87,6 +87,7 @@ API Test Agent Pro 是一个面向 **SDET / 测开工程师 / AI Infra 开发者
 - ✅ **短期记忆 Short Memory**：同一文件 + 同一错误签名 → 直接复用上次修复，**0 次 LLM 调用**
 - ✅ **长期记忆 Long Memory**：ChromaDB 向量检索 validated-only 的修复案例作为 few-shot，越修越聪明
 - ✅ **修复门控 AST Guardrails**：断言数量下降 / 缺 `def test_` 函数 / 语法错误 → **拒绝落盘**
+- ✅ **多 Agent 评审（Generator-Verifier）**：修复 Agent 生成方案 → 评审 Agent 语义复核（是否真解决根因 / 是否弱化断言 / 是否无关改动）→ 不合格打回重试，超过 `max_rejections` 自动交人
 - ✅ **原子写防半写**：生成和修复的文件落盘全部 `tempfile + fsync + os.replace`，中途 Ctrl+C 不毁文件
 - ✅ **统一异常 + Handoff 报告**：所有关键错误转成结构化的 handoff_report，异常时也写 `output/latest_run_report.json`
 - ✅ **沙箱安全执行**：pytest 子进程受 HostSandbox / DockerSandbox 约束（可写目录白名单 + 网络白名单 + 超时）
@@ -155,8 +156,11 @@ flowchart TD
   H -- 命中 --> I[直接复用修复<br/>0 次 LLM 调用]
   H -- 未命中 --> J[Long Memory Retriever<br/>ChromaDB few-shot 检索]
   J --> K[repair_chain + AST Gate<br/>断言下降/语法错/缺 test_ 拦截]
-  I --> L[apply_fix_node<br/>atomic_write_text 覆盖]
-  K --> L
+  K --> V[verify_fix_node 评审 Agent<br/>语义复核：根因/断言/无关改动]
+  V -- 通过 --> L[apply_fix_node<br/>atomic_write_text 覆盖]
+  V -- 打回(≤max_rejections) --> K
+  V -- 打回(>max_rejections) --> P
+  I --> L
   L --> M[retest：重新 pytest]
   M --> N{通过?}
   N -- 否 --> O{repair_round < max_rounds?}
@@ -324,6 +328,8 @@ python eval/runner.py --suite memory
 | `model.name`                | 聊天模型名                     | `deepseek-v4-pro`       |
 | `model.temperature`         | 生成温度（修复建议保持 0）     | `0`                     |
 | `heal.max_rounds`           | 单失败最多自愈轮数（熔断）     | `3`                     |
+| `verify.enable`             | 是否启用评审 Agent 语义复核    | `true`                  |
+| `verify.max_rejections`     | 评审打回后最多重试次数（超限交人） | `1`                  |
 | `memory.enable_long_memory` | 是否启用 ChromaDB 向量长期记忆 | `false`                 |
 | `memory.chroma_dir`         | 长期记忆向量库本地目录         | `.chroma`               |
 
@@ -351,7 +357,7 @@ api_test_agent_pro/
 │   ├── chains/                          # 业务能力链
 │   │   ├── generation_chain.py          #   分层工程生成 + 原子写
 │   │   ├── diagnosis_chain.py           #   三类诊断 + confidence / reasons / hint
-│   │   ├── repair_chain.py              #   LLM 修复 + AST 门控 + apply_repair_to_file
+│   │   ├── repair_chain.py              #   LLM 修复 + AST 门控 + verify_fix 评审 + apply_repair_to_file
 │   │   └── scenario_builder.py          #   Endpoint → CRUD 链 + 单接口 Scenario
 │   ├── memory/                          # 双层记忆
 │   │   ├── short_memory.py              #   file::error_signature → fix_code KV（0 LLM）
@@ -364,7 +370,7 @@ api_test_agent_pro/
 │   │   └── sandbox/                     #   安全执行：HostSandbox / DockerSandbox + policy（写路径/网络白名单 + 超时）
 │   ├── llm/                             # ⭐ 横切：模型供应商与 Prompt（可替换）
 │   │   ├── factory.py                   #   build_chat_llm / build_embeddings
-│   │   └── prompts.py                   #   generation / diagnosis / repair 三条 prompt
+│   │   └── prompts.py                   #   generation / diagnosis / repair / verify 四条 prompt
 │   ├── web/                             # Web 运行保护
 │   │   └── rate_limit.py                #   限流 + 并发门控
 │   └── core/                            # ⭐ 横切：通用底座（零业务依赖）
@@ -413,7 +419,8 @@ api_test_agent_pro/
 | 分类         | 技术 / 库                             | 作用                                           |
 | ------------ | ------------------------------------- | ---------------------------------------------- |
 | Agent 编排   | **LangGraph**                         | 自愈状态机、条件路由、轮次熔断、handoff        |
-| Prompt / LLM | **LangChain + langchain-openai**      | 诊断链、修复链、ChatOpenAI 兼容入口            |
+| 多 Agent 评审 | **Generator-Verifier**               | 修复方案先经评审 Agent 复核再落盘，打回重试 / 超限交人 |
+| Prompt / LLM | **LangChain + langchain-openai**      | 诊断链、修复链、评审链、ChatOpenAI 兼容入口    |
 | 长期记忆     | **ChromaDB**                          | validated-only 向量库 + few-shot 召回          |
 | 解析         | **Prance**                            | OpenAPI/Swagger 校验与解析（支持 YAML/JSON）   |
 | 执行引擎     | **pytest + pytest-json-report**       | 用例执行 + 结构化失败采集                      |

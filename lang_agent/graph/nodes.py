@@ -6,7 +6,7 @@ from typing import Any
 
 from ..chains.diagnosis_chain import diagnose
 from ..chains.generation_chain import generate_pytest_project
-from ..chains.repair_chain import LLMUnavailableError, RepairGateBlockedError, repair_test_file
+from ..chains.repair_chain import LLMUnavailableError, RepairGateBlockedError, repair_test_file, verify_fix
 from ..core.config import Settings
 from ..io.executor import TestRunnerError, run_pytest
 from ..memory.long_memory import LongMemory
@@ -216,8 +216,32 @@ class GraphNodes:
             error_type=str(state.get("error_type") or ""),
             error_summary=str(state.get("error_summary") or ""),
             few_shot_examples=[str(x) for x in (state.get("retrieved_examples") or [])],
+            feedback=str(state.get("verify_feedback") or ""),
         )
         return {"proposed_fix_code": fixed_code}
+
+    def verify_fix_node(self, state: AgentState) -> AgentState:
+        file_path = _resolve_test_file(state["tests_path"], state["current_file"])
+        original_code = file_path.read_text(encoding="utf-8")
+        proposed_code = str(state.get("proposed_fix_code") or "")
+        verdict = verify_fix(
+            self.settings,
+            original_code=original_code,
+            proposed_code=proposed_code,
+            error_log=str(state.get("current_error_log") or ""),
+            error_type=str(state.get("error_type") or ""),
+            error_summary=str(state.get("error_summary") or ""),
+        )
+        rejections = int(state.get("verify_rejections", 0))
+        if not verdict.approved:
+            rejections += 1
+        return {
+            "verification_approved": verdict.approved,
+            "verification_confidence": float(verdict.confidence),
+            "verification_reasons": list(verdict.reasons),
+            "verify_feedback": verdict.feedback if not verdict.approved else "",
+            "verify_rejections": rejections,
+        }
 
     def apply_fix_node(self, state: AgentState) -> AgentState:
         file_path = _resolve_test_file(state["tests_path"], state["current_file"])

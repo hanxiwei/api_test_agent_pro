@@ -28,6 +28,7 @@ from .router import (
     route_after_retest,
     route_after_short_memory,
     route_after_test_run,
+    route_after_verification,
 )
 from .state import AgentState
 
@@ -87,6 +88,7 @@ def _compile_heal_graph(nodes: GraphNodes):
     graph.add_node("lookup_short_memory_node", nodes.lookup_short_memory_node)
     graph.add_node("retrieve_long_memory_node", nodes.retrieve_long_memory_node)
     graph.add_node("repair_code_node", nodes.repair_code_node)
+    graph.add_node("verify_fix_node", nodes.verify_fix_node)
     graph.add_node("apply_fix_node", nodes.apply_fix_node)
     graph.add_node("retest_node", nodes.retest_node)
     graph.add_node("persist_memory_node", nodes.persist_memory_node)
@@ -126,7 +128,16 @@ def _compile_heal_graph(nodes: GraphNodes):
         },
     )
     graph.add_edge("retrieve_long_memory_node", "repair_code_node")
-    graph.add_edge("repair_code_node", "apply_fix_node")
+    graph.add_edge("repair_code_node", "verify_fix_node")
+    graph.add_conditional_edges(
+        "verify_fix_node",
+        route_after_verification,
+        {
+            "approved": "apply_fix_node",
+            "reject": "repair_code_node",
+            "handoff": "build_handoff_report_node",
+        },
+    )
     graph.add_edge("apply_fix_node", "retest_node")
     graph.add_conditional_edges(
         "retest_node",
@@ -164,6 +175,8 @@ def run_heal(
         "tests_path": str(Path(tests_path)),
         "repair_round": 0,
         "max_rounds": settings.heal.max_rounds,
+        "verify_rejections": 0,
+        "max_verify_rejections": settings.verify.max_rejections,
         "repair_history": [],
         "generated_files": [],
         "stopped_reason": "",

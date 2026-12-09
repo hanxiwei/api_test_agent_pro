@@ -9,6 +9,9 @@ model:
   temperature: 0
 heal:
   max_rounds: 3
+verify:
+  enable: true
+  max_rejections: 1
 memory:
   enable_long_memory: false
   chroma_dir: .chroma

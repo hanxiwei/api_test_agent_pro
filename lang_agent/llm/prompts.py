@@ -60,8 +60,12 @@ def repair_prompt(
     error_type: str,
     error_summary: str,
     few_shot_examples: list[str],
+    feedback: str = "",
 ) -> str:
     examples = "\n\n".join(few_shot_examples)
+    feedback_section = ""
+    if feedback:
+        feedback_section = f"\n\n上一轮评审未通过，请针对以下意见修正（不要删断言、不要删测试函数）：\n{feedback}"
     return f"""你是一名资深 Python 测试工程师。下面有一份 pytest 测试代码执行失败了，请修复这份测试代码。
 修复规则：
 1. 只修复测试代码，不要修改生产代码。
@@ -74,10 +78,44 @@ def repair_prompt(
 
 可参考的历史修复示例（可能为空）：
 {examples}
+{feedback_section}
 
 失败日志：
 {error_log}
 
 原始代码：
 {original_code}
+"""
+
+
+def verify_fix_prompt(
+    original_code: str,
+    proposed_code: str,
+    error_log: str,
+    error_type: str,
+    error_summary: str,
+) -> str:
+    return f"""你是一名资深测试代码评审专家。下面是一份 pytest 测试文件的「原始代码」和 AI 生成的「修复方案」。请评审这个修复方案是否可以接受，输出 JSON，不要使用 markdown 包裹。
+
+评审重点：
+1. 修复是否真正解决了失败日志中的根因（错误摘要：{error_summary}）
+2. 是否删除或弱化了原有断言（例如把 assert 改成 assert True、删除断言、放宽状态码判断）
+3. 是否删除或改名了 pytest 测试函数 def test_*
+4. 是否引入了与本次失败无关的大范围改动
+5. 是否只修改了测试代码、没有误改生产逻辑
+
+输出 JSON 字段：
+- approved: true 或 false
+- confidence: 0 到 1 之间的浮点数，表示对评审结论的置信度
+- reasons: 字符串数组，列出 2~4 条评审结论
+- issues: 字符串数组，列出发现的问题（没有则为空数组）
+
+失败日志：
+{error_log}
+
+原始代码：
+{original_code}
+
+修复方案：
+{proposed_code}
 """

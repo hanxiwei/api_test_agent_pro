@@ -15,10 +15,14 @@ except Exception:  # type: ignore[no-redef]
     def wait_exponential(*args, **kwargs):  # type: ignore[no-redef]
         return None
 
+import json
+import re
+from dataclasses import dataclass
+
 from ..core.config import Settings
 from ..core.utils import LLMUnavailableError, RepairGateBlockedError, atomic_write_text
 from ..llm.factory import build_chat_llm
-from ..llm.prompts import repair_prompt
+from ..llm.prompts import repair_prompt, verify_fix_prompt
 
 
 def _extract_code(text: str) -> str:
@@ -71,6 +75,7 @@ def repair_test_file(
     error_type: str,
     error_summary: str,
     few_shot_examples: list[str],
+    feedback: str = "",
 ) -> str:
     llm = build_chat_llm(settings.model)
     if llm is None:
@@ -86,6 +91,7 @@ def repair_test_file(
         error_type=error_type,
         error_summary=error_summary,
         few_shot_examples=few_shot_examples,
+        feedback=feedback,
     )
     try:
         msg = llm.invoke(prompt)
@@ -102,3 +108,94 @@ def repair_test_file(
 
 def apply_repair_to_file(target: str | Path, repaired_code: str) -> Path:
     return atomic_write_text(target, repaired_code)
+
+
+@dataclass(frozen=True)
+class Verification:
+    approved: bool
+    confidence: float = 0.0
+    reasons: tuple[str, ...] = ()
+    feedback: str = ""
+
+
+def _safe_str_list(value) -> list[str]:
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return []
+
+
+def _safe_confidence(value) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if number < 0:
+        return 0.0
+    if number > 1:
+        return 1.0
+    return number
+
+
+def _parse_verification_json(text: str) -> dict:
+    text = re.sub(r"^```(?:json)?\s*", "", text.strip())
+    text = re.sub(r"\s*```$", "", text)
+    return json.loads(text)
+
+
+def verify_fix(
+    settings: Settings,
+    original_code: str,
+    proposed_code: str,
+    error_log: str,
+    error_type: str,
+    error_summary: str,
+) -> Verification:
+    # 1. 程序规则硬校验（零 LLM）：守住「删断言 / 删测试函数 / 语法错」三条红线
+    try:
+        _validate_repaired_code(original_code, proposed_code)
+    except RepairGateBlockedError as exc:
+        hint = getattr(exc, "user_hint", "") or str(exc)
+        return Verification(
+            approved=False,
+            confidence=1.0,
+            reasons=(str(exc),),
+            feedback=hint,
+        )
+
+    # 2. 语义评审（评审 Agent）：可开关，无 LLM 时退回程序规则结论
+    if not settings.verify.enable:
+        return Verification(approved=True, confidence=1.0, reasons=("程序规则校验通过（语义评审已关闭）",))
+
+    llm = build_chat_llm(settings.model)
+    if llm is None:
+        return Verification(approved=True, confidence=1.0, reasons=("程序规则校验通过（无 LLM，跳过语义评审）",))
+
+    prompt = verify_fix_prompt(
+        original_code=original_code,
+        proposed_code=proposed_code,
+        error_log=error_log,
+        error_type=error_type,
+        error_summary=error_summary,
+    )
+    try:
+        msg = llm.invoke(prompt)
+        obj = _parse_verification_json(str(getattr(msg, "content", msg)))
+        approved = bool(obj.get("approved", False))
+        reasons = tuple(_safe_str_list(obj.get("reasons", [])))
+        issues = _safe_str_list(obj.get("issues", []))
+        feedback = "\n".join(issues) if issues else "\n".join(reasons)
+        if not reasons:
+            reasons = ("评审未给出明确结论",)
+        return Verification(
+            approved=approved,
+            confidence=_safe_confidence(obj.get("confidence", 0.0)),
+            reasons=reasons,
+            feedback=feedback,
+        )
+    except Exception as exc:
+        # 评审链路本身失败时，退回程序规则结论，避免评审变成新的失败点
+        return Verification(
+            approved=True,
+            confidence=0.5,
+            reasons=(f"语义评审失败，仅程序规则通过：{exc}",),
+        )
